@@ -203,6 +203,7 @@ func TestSource_Read_continueSnapshot(t *testing.T) {
 
 	// restart the source after the pause,
 	// with the last record's position
+	underTest = restartSource(underTest)
 	err = underTest.Open(ctx, record.Position)
 	is.NoErr(err)
 
@@ -343,6 +344,7 @@ func TestSource_Read_successCDCAfterSnapshotPause(t *testing.T) {
 	is.NoErr(err)
 
 	// resume the source
+	underTest = restartSource(underTest)
 	err = underTest.Open(ctx, record.Position)
 	is.NoErr(err)
 
@@ -425,6 +427,7 @@ func TestSource_Read_continueCDC(t *testing.T) {
 
 	// restart the source after the pause,
 	// with the last record's position
+	underTest = restartSource(underTest)
 	err = underTest.Open(ctx, record.Position)
 	is.NoErr(err)
 
@@ -457,6 +460,7 @@ func TestSource_Read_continueCDC(t *testing.T) {
 
 	// restart the source one more time,
 	// with the last record's position
+	underTest = restartSource(underTest)
 	err = underTest.Open(ctx, record.Position)
 	is.NoErr(err)
 
@@ -606,4 +610,16 @@ func deleteTestItem(
 	}
 
 	return nil
+}
+
+// restartSource returns a new source with the configuration of old. Since SDK
+// v0.18.4 a source that was torn down refuses to open again: a restart is a new
+// instance, as it is in Conduit.
+func restartSource(old sdk.Source) sdk.Source {
+	fresh := source.NewSource()
+
+	//nolint:forcetypeassert // we know it's *Config
+	*fresh.Config().(*source.Config) = *old.Config().(*source.Config)
+
+	return fresh
 }
