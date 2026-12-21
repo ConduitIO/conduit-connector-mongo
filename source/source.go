@@ -129,7 +129,10 @@ func (s *Source) Open(ctx context.Context, sdkPosition opencdc.Position) error {
 		return fmt.Errorf("get mongo collection: %w", err)
 	}
 
-	s.iterator, err = iterator.NewCombined(ctx, iterator.CombinedParams{
+	// A local variable: a failed NewCombined returns a nil *Combined, and storing it
+	// in the interface field would make Teardown call Stop on a nil pointer.
+	// guard: open-failure-keeps-iterator-nil tests=TestSource_Teardown_AfterFailedOpen
+	it, err := iterator.NewCombined(ctx, iterator.CombinedParams{
 		Collection:                               collection,
 		BatchSize:                                s.config.BatchSize,
 		Snapshot:                                 s.config.Snapshot,
@@ -143,6 +146,7 @@ func (s *Source) Open(ctx context.Context, sdkPosition opencdc.Position) error {
 
 		return fmt.Errorf("create combined iterator: %w", err)
 	}
+	s.iterator = it
 
 	return nil
 }
@@ -174,6 +178,7 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 	if err := ctx.Err(); err != nil {
 		return opencdc.Record{}, fmt.Errorf("read: %w", err)
 	}
+	parent := ctx
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -188,11 +193,20 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 	// deadline that expires inside a getMore ends the stream with "timed out while
 	// checking out a connection", and every later Read returns the same error.
 	// guard: read-ignores-caller-deadline tests=TestSource_Read_CallerDeadlineDoesNotEndTheStream
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), iteratorCallTimeout)
+	//
+	// Cancellation is not a deadline: the SDK cancels this context at Teardown
+	// and waits for Read to return (it gives up after 30 s and then skips our
+	// Teardown, which leaves the cursor and the pool open). Read honours it.
+	// guard: read-honours-cancel tests=TestSource_Teardown_ReturnsWhileReadIsBlocked
+	ctx, cancel := callContext(ctx)
 	defer cancel()
 
 	hasNext, err := s.iterator.HasNext(ctx)
 	if err != nil {
+		if ctx.Err() != nil && parent.Err() != nil {
+			return opencdc.Record{}, fmt.Errorf("read: %w", parent.Err())
+		}
+
 		return opencdc.Record{}, fmt.Errorf("has next: %w", err)
 	}
 
@@ -206,6 +220,23 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 	}
 
 	return record, nil
+}
+
+// callContext returns the context for one call to the iterator: it ends when the
+// call takes [iteratorCallTimeout] or when parent is cancelled, and it ignores
+// parent's deadline (see Read). The returned cancel function must be called.
+func callContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), iteratorCallTimeout)
+	stop := context.AfterFunc(parent, func() {
+		if errors.Is(parent.Err(), context.Canceled) {
+			cancel()
+		}
+	})
+
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // Ack just logs a provided position.

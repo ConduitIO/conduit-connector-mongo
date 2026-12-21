@@ -21,11 +21,15 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 )
+
+// stopTimeout bounds closing the cursors of a failed [NewCombined].
+const stopTimeout = 10 * time.Second
 
 // Combined is a combined iterator for MongoDB.
 // It consists of the cdc and snapshot iterators.
@@ -54,8 +58,14 @@ type CombinedParams struct {
 }
 
 // NewCombined creates a new instance of the [Combined].
-func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) {
+//
+// When it fails it closes what it had opened: the caller gets no iterator to stop,
+// and an open change stream would keep its cursor on the server until it times out.
+func NewCombined(ctx context.Context, params CombinedParams) (_ *Combined, err error) {
 	combined := &Combined{}
+
+	// guard: new-combined-closes-on-failure tests=TestSource_Open_FailureKillsTheChangeStreamCursor
+	defer func() { combined.stopIfFailed(ctx, err) }()
 
 	position, err := parsePosition(params.SDKPosition)
 	if err != nil && !errors.Is(err, errNilSDKPosition) {
@@ -129,6 +139,20 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 	}
 
 	return combined, nil
+}
+
+// stopIfFailed closes what a failed [NewCombined] opened, and does nothing when
+// err is nil. The context of the failed call may be the reason it failed (the SDK
+// cancels it at Teardown), so closing has a bounded one of its own.
+func (c *Combined) stopIfFailed(ctx context.Context, err error) {
+	if err == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
+	defer cancel()
+
+	_ = c.Stop(ctx)
 }
 
 // HasNext returns a bool indicating whether the iterator has the next record to return or not.
